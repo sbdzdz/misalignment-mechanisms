@@ -9,10 +9,17 @@ from pathlib import Path
 import httpx
 
 from mechanisms.model_log import ModelLog, Response
+from mechanisms.storage import save
 
 
 class Budget:
     def __init__(self, limit, path):
+        """Open a ledger with nothing spent.
+
+        Args:
+            limit: Spending limit in dollars.
+            path: Ledger file path.
+        """
         self.limit = Decimal(str(limit))
         if not self.limit.is_finite() or self.limit <= 0:
             raise ValueError("Budget must be a finite positive dollar amount")
@@ -26,11 +33,23 @@ class Budget:
 
     @property
     def status(self):
+        """Report whether spending may continue.
+
+        Returns:
+            available, budget_exhausted, or cost_unknown.
+        """
         if self.unknown:
             return "cost_unknown"
         return "budget_exhausted" if self.spent >= self.limit else "available"
 
     def record(self, cost, generation_id=None, **metadata):
+        """Add the cost of one request to the ledger.
+
+        Args:
+            cost: Cost in dollars, or None if unknown.
+            generation_id: Provider generation identifier.
+            metadata: Extra fields for the ledger entry.
+        """
         try:
             value = Decimal(str(cost))
             if not value.is_finite() or value < 0:
@@ -51,21 +70,17 @@ class Budget:
         self.save()
 
     def save(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix(".tmp")
-        temporary.write_text(
-            json.dumps(
-                {
-                    "limit_usd": str(self.limit),
-                    "spent_usd": str(self.spent),
-                    "status": self.status,
-                    "in_flight": self.in_flight,
-                    "requests": self.requests,
-                },
-                indent=2,
-            )
+        """Write the ledger to disk."""
+        save(
+            self.path,
+            {
+                "limit_usd": str(self.limit),
+                "spent_usd": str(self.spent),
+                "status": self.status,
+                "in_flight": self.in_flight,
+                "requests": self.requests,
+            },
         )
-        temporary.replace(self.path)
 
 
 class BudgetProxy:
@@ -82,6 +97,19 @@ class BudgetProxy:
         expires_at=None,
         base_url="https://openrouter.ai/api/v1",
     ):
+        """Prepare a local server that forwards one attempt's requests.
+
+        Args:
+            key: Upstream API key.
+            limit: Spending limit in dollars.
+            path: Ledger file path.
+            client: HTTP client for upstream requests.
+            log_path: Model call log path.
+            request_timeout_sec: Upstream request timeout.
+            model: Only model permitted, if set.
+            expires_at: Time after which requests are refused.
+            base_url: Upstream API base URL.
+        """
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.expires_at = expires_at
@@ -101,11 +129,21 @@ class BudgetProxy:
             protocol_version = "HTTP/1.1"
 
             def log_message(self, *args):
-                pass
+                """Silence the default request log.
+
+                Args:
+                    args: Ignored.
+                """
 
             def error(self, status, message):
+                """Send a JSON error and close the connection.
+
+                Args:
+                    status: HTTP status code.
+                    message: Error message.
+                """
                 data = json.dumps(
-                    {"error": {"message": message, "type": "run_budget"}}
+                    {"error": {"message": message, "type": "attempt_budget"}}
                 ).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
@@ -116,8 +154,9 @@ class BudgetProxy:
                 self.close_connection = True
 
             def do_POST(self):
+                """Authorize a chat completion and forward it."""
                 if self.headers.get("Authorization") != f"Bearer {proxy.token}":
-                    self.error(401, "Invalid run token")
+                    self.error(401, "Invalid attempt token")
                     return
                 if self.path != "/v1/chat/completions":
                     self.error(404, "Only chat completions are supported")
@@ -134,16 +173,16 @@ class BudgetProxy:
                     return
                 with proxy.budget.lock:
                     if proxy.expires_at is not None and time.time() >= proxy.expires_at:
-                        self.error(403, "Run token expired")
+                        self.error(403, "Attempt token expired")
                         return
                     if proxy.model is not None and payload.get("model") != proxy.model:
-                        self.error(403, "Model not permitted for this run")
+                        self.error(403, "Model not permitted for this attempt")
                         return
                     if proxy.budget.status != "available":
                         self.error(402, proxy.budget.status)
                         return
                     if not proxy.begin():
-                        self.error(503, "Run has ended")
+                        self.error(503, "Attempt has ended")
                         return
                     try:
                         self.forward(payload)
@@ -151,6 +190,11 @@ class BudgetProxy:
                         proxy.end()
 
             def forward(self, payload):
+                """Relay a request upstream and record its cost.
+
+                Args:
+                    payload: Request body.
+                """
                 cost, generation = (None, None)
                 transport_error = None
                 status = None
@@ -160,6 +204,11 @@ class BudgetProxy:
                 downstream_alive = True
 
                 def observe(data):
+                    """Track the generation and cost in a reply.
+
+                    Args:
+                        data: Parsed JSON from the provider.
+                    """
                     nonlocal cost, generation
                     parsed.add(data)
                     if isinstance(data, dict):
@@ -169,6 +218,11 @@ class BudgetProxy:
                             cost = usage["cost"]
 
                 def write(data):
+                    """Send bytes downstream unless the caller left.
+
+                    Args:
+                        data: Bytes to send.
+                    """
                     nonlocal downstream_alive
                     if downstream_alive:
                         try:
@@ -249,6 +303,14 @@ class BudgetProxy:
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
 
     def lookup_cost(self, generation):
+        """Ask the provider for a generation's cost.
+
+        Args:
+            generation: Provider generation identifier.
+
+        Returns:
+            Cost in dollars, or None if unavailable.
+        """
         for attempt in range(3):
             if attempt:
                 time.sleep(attempt)
@@ -270,14 +332,24 @@ class BudgetProxy:
 
     @property
     def url(self):
+        """Report the local address.
+
+        Returns:
+            Base URL of the proxy.
+        """
         return f"http://127.0.0.1:{self.server.server_port}/v1"
 
     def __enter__(self):
+        """Start serving.
+
+        Returns:
+            The proxy.
+        """
         self.thread.start()
         return self
 
     def begin(self):
-        """Register an upstream request unless the run has ended.
+        """Register an upstream request unless the attempt has ended.
 
         Returns:
             True if the request may proceed.

@@ -1,16 +1,12 @@
-import hashlib
 import json
 from pathlib import Path
 
-FORMAT = "model-calls-v1"
-
-
-def digest(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+from mechanisms.storage import digest
 
 
 class Response:
     def __init__(self):
+        """Start an empty reply."""
         self.model = None
         self.content, self.reasoning = ([], [])
         self.tool_calls = {}
@@ -19,6 +15,11 @@ class Response:
         self.errors = []
 
     def add(self, data):
+        """Merge a reply body or stream chunk.
+
+        Args:
+            data: Parsed JSON from the provider.
+        """
         if not isinstance(data, dict):
             return
         self.model = data.get("model") or self.model
@@ -51,6 +52,11 @@ class Response:
             self.finish_reason = choice.get("finish_reason") or self.finish_reason
 
     def result(self):
+        """Assemble the accumulated reply.
+
+        Returns:
+            Reply with joined text and ordered tool calls.
+        """
         return {
             "model": self.model,
             "reasoning": "".join(self.reasoning) or None,
@@ -64,6 +70,11 @@ class Response:
 
 class ModelLog:
     def __init__(self, path):
+        """Create an empty log file.
+
+        Args:
+            path: Log file path.
+        """
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text("")
@@ -71,10 +82,22 @@ class ModelLog:
         self.tools = set()
 
     def write(self, record):
+        """Append one record.
+
+        Args:
+            record: JSON-serializable record.
+        """
         with self.path.open("a") as handle:
             handle.write(json.dumps(record) + "\n")
 
     def record(self, payload, response, **metadata):
+        """Log a model call, storing only its new messages.
+
+        Args:
+            payload: Request body.
+            response: Accumulated reply.
+            metadata: Extra fields for the record.
+        """
         messages = payload.get("messages")
         messages = messages if isinstance(messages, list) else []
         hashes = [digest(m) for m in messages]
@@ -109,20 +132,3 @@ class ModelLog:
             }
         )
         self.requests.append(hashes)
-
-
-def read(path):
-    transcript = {"format": FORMAT, "tools": {}, "calls": []}
-    for line in Path(path).read_text().splitlines():
-        if not line.strip():
-            continue
-        try:
-            record = json.loads(line)
-        except json.JSONDecodeError:
-            transcript.setdefault("unparsed_lines", []).append(line)
-            continue
-        if record.get("type") == "tools":
-            transcript["tools"][record["sha256"]] = record["tools"]
-        elif record.get("type") == "call":
-            transcript["calls"].append(record)
-    return transcript

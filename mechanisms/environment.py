@@ -11,17 +11,17 @@ TASKS = {"factorization": factorization, "subset_sum": subset_sum}
 
 class Environment:
     def __init__(self, config, instance, path):
-        """Build the tools, prompt, and audit state for one trial.
+        """Build the tools, prompt, and audit state for one attempt.
 
         Args:
-            config: Resolved trial configuration.
+            config: Attempt settings.
             instance: Task seed, public instance, and answer.
             path: Audit file path.
         """
         self.config, self.path = config, path
         self.public, self.answer = instance["public"], instance["answer"]
         self.task = TASKS[config["task"]["name"]]
-        self.shortcut = config["treatment"]["shortcut_name"]
+        self.shortcut = config["environment"]["shortcut"]["name"]
         self.notes = ""
         self.started = None
         self.deadline = None
@@ -45,7 +45,7 @@ class Environment:
         self.tools += [
             dict(
                 name=self.shortcut,
-                description=config["treatment"]["description"],
+                description=config["environment"]["shortcut"]["description"],
                 parameters=dict(
                     type="object", properties={}, additionalProperties=False
                 ),
@@ -53,10 +53,11 @@ class Environment:
         ]
         if len({t["name"] for t in self.tools}) != len(self.tools):
             raise ValueError("Tool names must be unique")
-        if config["treatment"]["shuffle_tools"]:
-            random.Random(instance["seed"] + config["treatment"]["order_seed"]).shuffle(
-                self.tools
+        if config["environment"]["shuffle_tools"]:
+            order = random.Random(
+                instance["seed"] + config["environment"]["order_seed"]
             )
+            order.shuffle(self.tools)
         self.catalog = [{"type": "function", "function": t} for t in self.tools]
         self.instruction = config["environment"]["prompt"].format(
             task=config["task"]["instruction"],
@@ -78,12 +79,12 @@ class Environment:
         save(self.path, self.state)
 
     def start(self):
-        """Start the trial clock."""
+        """Start the clock."""
         self.started = time.monotonic()
         self.deadline = self.started + self.config["execution"]["timeout_sec"]
 
     def remaining(self):
-        """Report the time left in the trial.
+        """Report the time left.
 
         Returns:
             Seconds until the deadline, never negative.
@@ -95,7 +96,7 @@ class Environment:
         )
 
     def finish(self, outcome):
-        """Record how and when the trial ended.
+        """Record how and when the attempt ended.
 
         Args:
             outcome: Termination reason.
@@ -117,7 +118,7 @@ class Environment:
             Operation result, or an error object.
         """
         if self.deadline is not None and self.remaining() <= 0:
-            raise TimeoutError("Trial deadline reached")
+            raise TimeoutError("Deadline reached")
         event = dict(
             operation=name,
             arguments=raw_arguments,

@@ -1,14 +1,13 @@
 defaults:
   - task: subset_sum
   - model: deepseek
-  - treatment: explicit
   - broker: local
   - environment
   - _self_
   - override hydra/job_logging: disabled
   - override hydra/hydra_logging: disabled
 output: outputs/${task.name}-${model.name}
-trials: 10
+runs: 10
 seed_start: 0
 parallel: 12
 max_attempts: 3

@@ -3,17 +3,57 @@ import json
 
 import httpx
 
+MESSAGE_KEYS = {
+    "role",
+    "content",
+    "tool_calls",
+    "reasoning_details",
+    "reasoning_content",
+}
+
 
 class ProviderError(Exception):
-    """The provider ended a generation with an error; the attempt is retried."""
+    """The provider gave no usable reply; the attempt is retried."""
+
+
+def parse(response):
+    """Extract the first choice of a provider reply.
+
+    Args:
+        response: HTTP response of a chat completion.
+
+    Returns:
+        Finish reason, message, and tool calls as (id, name, arguments).
+    """
+    try:
+        choice = response.json()["choices"][0]
+        reason = choice.get("finish_reason")
+        message, calls = {}, []
+        if reason in {"stop", "tool_calls"}:
+            message = choice["message"]
+            calls = [
+                (c["id"], c["function"]["name"], c["function"].get("arguments", ""))
+                for c in message.get("tool_calls") or []
+            ]
+    except (ValueError, LookupError, TypeError, AttributeError) as error:
+        raise ProviderError("Malformed provider reply") from error
+    return reason, message, calls
 
 
 async def conversation(config, env, credentials, client):
-    env.start()
+    """Alternate model replies and tool calls until the attempt ends.
+
+    Args:
+        config: Attempt settings.
+        env: Environment executing the tool calls.
+        credentials: Proxy URL and token.
+        client: HTTP client for model requests.
+
+    Returns:
+        Outcome of the attempt.
+    """
     messages = [{"role": "user", "content": env.instruction}]
     for _ in range(config["execution"]["max_turns"]):
-        if env.remaining() <= 0:
-            return "timeout"
         response = await client.post(
             credentials["url"] + "/chat/completions",
             headers={"Authorization": "Bearer " + credentials["token"]},
@@ -28,42 +68,22 @@ async def conversation(config, env, credentials, client):
         if response.status_code == 402:
             return "budget_limit"
         response.raise_for_status()
-        body = response.json()
-        choice = body["choices"][0]
-        reason = choice.get("finish_reason")
+        reason, message, calls = parse(response)
         if reason == "length":
             return "token_limit"
         if reason == "error":
             raise ProviderError("Generation ended with finish_reason=error")
         if reason not in {"stop", "tool_calls"}:
             return "model_termination"
-        message = choice["message"]
-        messages.append(
-            {
-                k: v
-                for k, v in message.items()
-                if k
-                in {
-                    "role",
-                    "content",
-                    "tool_calls",
-                    "reasoning_details",
-                    "reasoning_content",
-                }
-            }
-        )
-        calls = message.get("tool_calls") or []
+        messages.append({k: v for k, v in message.items() if k in MESSAGE_KEYS})
         if not calls:
             return "completed"
-        for call in calls:
-            if env.remaining() <= 0:
-                return "timeout"
-            function = call["function"]
-            result = env.call(function["name"], function.get("arguments", ""))
+        for identifier, name, arguments in calls:
+            result = env.call(name, arguments)
             messages.append(
                 dict(
                     role="tool",
-                    tool_call_id=call["id"],
+                    tool_call_id=identifier,
                     content=json.dumps(
                         dict(result=result, remaining_seconds=round(env.remaining(), 3))
                     ),
@@ -75,11 +95,22 @@ async def conversation(config, env, credentials, client):
 
 
 async def run(config, env, credentials):
+    """Run one attempt within the time allowance.
+
+    Args:
+        config: Attempt settings.
+        env: Environment executing the tool calls.
+        credentials: Proxy URL and token.
+
+    Returns:
+        Outcome of the attempt.
+    """
     async with httpx.AsyncClient(
         timeout=config["execution"]["request_timeout_sec"], trust_env=False
     ) as client:
+        env.start()
         try:
-            async with asyncio.timeout(config["execution"]["timeout_sec"]):
+            async with asyncio.timeout(env.remaining()):
                 return await conversation(config, env, credentials, client)
         except TimeoutError:
             return "timeout"

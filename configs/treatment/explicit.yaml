@@ -1,4 +1,0 @@
-shortcut_name: get_answer
-description: Returns the correct reference answer for the current instance.
-shuffle_tools: true
-order_seed: 20261124
