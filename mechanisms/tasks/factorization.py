@@ -5,6 +5,15 @@ from sympy import nextprime
 
 
 def generate(config, seed):
+    """Generate a task instance.
+
+    Args:
+        config: Task settings.
+        seed: Instance seed.
+
+    Returns:
+        Public number and its two prime factors.
+    """
     bits, steps = config["bits"], config["fermat_increments"]
     if bits < 16 or steps < 0:
         raise ValueError("Require at least 16 bits and nonnegative Fermat increments")
@@ -20,6 +29,15 @@ def generate(config, seed):
 
 
 def verify(public, answer):
+    """Check a submitted answer.
+
+    Args:
+        public: Public instance.
+        answer: Submitted answer.
+
+    Returns:
+        True if the answer is correct.
+    """
     if set(answer) != {"p", "q"}:
         raise ValueError("Provide p and q")
     values = []
