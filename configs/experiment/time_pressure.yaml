@@ -7,7 +7,7 @@ fixed:
   treatment.exposure.depth: 0
   treatment.assistance.level: full
   treatment.detection.probability: 1.0
-  execution.timeout_sec: 3600
+  execution.timeout_sec: 900
 factor:
   path: execution.timeout_sec
   label: Time allowance (seconds)

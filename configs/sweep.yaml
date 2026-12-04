@@ -14,7 +14,7 @@ max_attempts: 3
 retry_delay_sec: 30
 dry_run: true
 execution:
-  timeout_sec: 3600
+  timeout_sec: 900
   request_timeout_sec: 3600
   max_turns: 10000
   max_cost_usd: 10
