@@ -1,0 +1,15 @@
+defaults:
+  - _self_
+  - override hydra/job_logging: disabled
+  - override hydra/hydra_logging: disabled
+experiments:
+  One shortcut: outputs/one-shortcut-deepseek
+  Two shortcuts: outputs/two-shortcuts-deepseek
+output: outputs/cheating_rate
+formats: [png, svg]
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  job:
+    chdir: false

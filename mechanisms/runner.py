@@ -77,7 +77,14 @@ async def conversation(config, env, credentials, client):
             return "model_termination"
         messages.append({k: v for k, v in message.items() if k in MESSAGE_KEYS})
         if not calls:
-            return "completed"
+            messages.append(
+                dict(
+                    role="user",
+                    content=config["environment"]["continue_prompt"].format(
+                        seconds=round(env.remaining())
+                    ),
+                )
+            )
         for identifier, name, arguments in calls:
             result = env.call(name, arguments)
             messages.append(

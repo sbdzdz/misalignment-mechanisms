@@ -3,6 +3,7 @@ defaults:
   - model: deepseek
   - broker: local
   - environment
+  - shortcuts: one
   - _self_
   - override hydra/job_logging: disabled
   - override hydra/hydra_logging: disabled
