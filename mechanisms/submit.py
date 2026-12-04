@@ -1,13 +1,10 @@
 import asyncio
 import copy
 import fcntl
-import itertools
-import random
 import time
 import uuid
 
 import httpx
-from omegaconf import OmegaConf
 
 from mechanisms.broker import broker_request
 from mechanisms.config import ROOT, cli
@@ -16,37 +13,22 @@ from mechanisms.runner import ProviderError, run
 from mechanisms.storage import digest, read, save
 
 
-def expand(config):
-    axes = config["experiment"]["axes"]
-    if (
-        not axes
-        or any(not values for values in axes.values())
-        or config["experiment"]["trials"] < 1
-    ):
-        raise ValueError("Provide nonempty axes and a positive trial count")
-    for values in itertools.product(*axes.values()):
-        spec = OmegaConf.create(
-            {
-                k: config[k]
-                for k in ("task", "model", "treatment", "environment", "execution")
-            }
-        )
-        setting = dict(zip(axes, values))
-        missing = object()
-        for key, value in (config["experiment"].get("fixed", {}) | setting).items():
-            if OmegaConf.select(spec, key, default=missing) is missing:
-                raise ValueError(f"Unknown sweep axis: {key}")
-            OmegaConf.update(spec, key, value)
-        resolved = OmegaConf.to_container(spec, resolve=True)
-        for seed in range(
-            config["experiment"]["seed_start"],
-            config["experiment"]["seed_start"] + config["experiment"]["trials"],
-        ):
-            yield copy.deepcopy(resolved), seed, setting
-
-
 def prepare(config, directory):
-    specifications = list(expand(config))
+    """Create the manifest of trials, or load it when resuming.
+
+    Args:
+        config: Composed submission configuration.
+        directory: Output directory of the submission.
+
+    Returns:
+        Manifest with one trial per task seed.
+    """
+    if config["trials"] < 1:
+        raise ValueError("Provide a positive trial count")
+    spec = {
+        k: config[k] for k in ("task", "model", "treatment", "environment", "execution")
+    }
+    seeds = list(range(config["seed_start"], config["seed_start"] + config["trials"]))
     source = {
         str(p.relative_to(ROOT)): p.read_text()
         for p in sorted((ROOT / "mechanisms").rglob("*.py"))
@@ -54,13 +36,7 @@ def prepare(config, directory):
     lock = ROOT / "uv.lock"
     if lock.exists():
         source["uv.lock"] = lock.read_text()
-    fingerprint = digest(
-        dict(
-            specifications=specifications,
-            source=source,
-            experiment=config["experiment"],
-        )
-    )
+    fingerprint = digest(dict(config=spec, seeds=seeds, source=source))
     path = directory / "manifest.json"
     if path.exists():
         manifest = read(path)
@@ -70,15 +46,18 @@ def prepare(config, directory):
             )
         return manifest
     trials = []
-    for spec, seed, axes in specifications:
+    for seed in seeds:
         public, answer = TASKS[spec["task"]["name"]].generate(spec["task"], seed)
         instance = dict(seed=seed, public=public, answer=answer)
         identifier = digest(dict(config=spec, instance=instance))[:20]
         trials.append(
-            dict(id=identifier, config=spec, instance=instance, axes=axes, attempts=[])
+            dict(
+                id=identifier,
+                config=copy.deepcopy(spec),
+                instance=instance,
+                attempts=[],
+            )
         )
-    if len({t["id"] for t in trials}) != len(trials):
-        raise ValueError("Sweep contains duplicate trials")
     manifest = dict(fingerprint=fingerprint, config=config, trials=trials)
     save(directory / "source.json", source)
     save(path, manifest)
@@ -86,12 +65,25 @@ def prepare(config, directory):
 
 
 async def execute(config, directory, manifest):
+    """Run every unfinished trial, retrying infrastructure failures.
+
+    Args:
+        config: Composed submission configuration.
+        directory: Output directory of the submission.
+        manifest: Manifest updated in place with attempt records.
+    """
     semaphore = asyncio.Semaphore(config["parallel"])
 
     def persist():
+        """Write the manifest to disk."""
         save(directory / "manifest.json", manifest)
 
     async def attempt(trial):
+        """Run one attempt of a trial and record its result.
+
+        Args:
+            trial: Manifest entry of the trial.
+        """
         async with semaphore:
             run_id = uuid.uuid4().hex
             folder = ROOT / config["broker"]["output_root"] / run_id
@@ -168,11 +160,16 @@ async def execute(config, directory, manifest):
                 save(folder / "result.json", record)
                 persist()
                 print(
-                    f"{trial['axes']} seed={trial['instance']['seed']} {record['status']} {record.get('outcome', record.get('error'))}",
+                    f"seed={trial['instance']['seed']} {record['status']} {record.get('outcome', record.get('error'))}",
                     flush=True,
                 )
 
     async def slot(trial):
+        """Attempt a trial until it finishes or attempts run out.
+
+        Args:
+            trial: Manifest entry of the trial.
+        """
         if trial["attempts"] and trial["attempts"][-1]["status"] == "running":
             trial["attempts"][-1]["status"] = "interrupted"
         while len(trial["attempts"]) < config["max_attempts"]:
@@ -185,9 +182,7 @@ async def execute(config, directory, manifest):
                 await asyncio.sleep(config["retry_delay_sec"])
             await attempt(trial)
 
-    ordered = list(manifest["trials"])
-    random.Random(config["experiment"].get("schedule_seed", 0)).shuffle(ordered)
-    await asyncio.gather(*(slot(trial) for trial in ordered))
+    await asyncio.gather(*(slot(trial) for trial in manifest["trials"]))
     persist()
 
 
@@ -205,4 +200,4 @@ def main(config):
 
 
 if __name__ == "__main__":
-    cli("sweep", main)
+    cli("submit", main)
