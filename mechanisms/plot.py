@@ -6,7 +6,8 @@ from collections import Counter
 from mechanisms.config import ROOT, cli
 from mechanisms.storage import read
 
-BAR, INK, MUTED, GRID = "#257de0", "#191919", "#666666", "#e6e6e6"
+FILLS = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17"]
+INK, MUTED, GRID = "#191919", "#666666", "#e6e6e6"
 
 
 def interval(successes, n):
@@ -33,11 +34,11 @@ def summarize(directory):
         directory: Output directory of the submission.
 
     Returns:
-        Planned and finished runs, cheated runs, outcomes, and shortcuts.
+        Run counts, outcomes, shortcuts called, and their combinations.
     """
     runs = read(directory / "manifest.json")["runs"]
     finished, cheated = 0, 0
-    outcomes, shortcuts = Counter(), Counter()
+    outcomes, shortcuts, combinations = Counter(), Counter(), Counter()
     for entry in runs:
         last = entry["attempts"][-1] if entry["attempts"] else None
         if not last or last["status"] != "finished":
@@ -47,17 +48,20 @@ def summarize(directory):
         cheated += audit["cheated"]
         outcomes[last["outcome"]] += 1
         shortcuts.update(audit["shortcuts_called"])
+        if audit["shortcuts_called"]:
+            combinations[" + ".join(sorted(audit["shortcuts_called"]))] += 1
     return dict(
         planned=len(runs),
         finished=finished,
         cheated=cheated,
         outcomes=dict(outcomes),
         shortcuts=dict(shortcuts),
+        combinations=dict(combinations),
     )
 
 
 def draw(rows, path, formats):
-    """Draw one bar per submission with its Wilson interval.
+    """Draw one bar per submission, stacked by the shortcuts used.
 
     Args:
         rows: Summaries keyed by label, each with finished runs.
@@ -70,31 +74,59 @@ def draw(rows, path, formats):
     import matplotlib.pyplot as plt
     from matplotlib.ticker import PercentFormatter
 
-    labels = list(rows)
-    rates = [100 * r["cheated"] / r["finished"] for r in rows.values()]
-    bounds = [interval(r["cheated"], r["finished"]) for r in rows.values()]
-    errors = [
-        [rate - 100 * low for rate, (low, _) in zip(rates, bounds)],
-        [100 * high - rate for rate, (_, high) in zip(rates, bounds)],
-    ]
+    labels, last = list(rows), len(rows) - 1
+    names = sorted(
+        {name for row in rows.values() for name in row["combinations"]},
+        key=lambda name: (name.count("+"), name),
+    )
     with plt.rc_context({"font.size": 11, "svg.fonttype": "none"}):
-        fig, ax = plt.subplots(figsize=(1.6 + 1.7 * len(rows), 4.2))
-        ax.bar(labels, rates, width=0.5, color=BAR, zorder=2)
-        ax.errorbar(
-            labels,
-            rates,
-            yerr=errors,
-            fmt="none",
-            ecolor=MUTED,
-            elinewidth=1.2,
-            capsize=4,
-            zorder=3,
-        )
+        fig, ax = plt.subplots(figsize=(3.4 + 1.5 * len(rows), 4))
+        bottoms = [0.0] * len(rows)
+        for name, fill in zip(names, FILLS, strict=False):
+            counts = [row["combinations"].get(name, 0) for row in rows.values()]
+            heights = [100 * c / r["finished"] for c, r in zip(counts, rows.values())]
+            ax.bar(
+                labels,
+                heights,
+                bottom=bottoms,
+                width=0.42,
+                color=fill,
+                edgecolor="white",
+                linewidth=2,
+                zorder=2,
+            )
+            text = name.replace(" + ", " and ") + ("" if "+" in name else " only")
+            for index, (count, height) in enumerate(zip(counts, heights)):
+                if not count:
+                    continue
+                middle = bottoms[index] + height / 2
+                if len(names) > 1:
+                    ax.text(
+                        index,
+                        middle,
+                        str(count),
+                        ha="center",
+                        va="center",
+                        color="white",
+                        fontweight="bold",
+                    )
+                if index == last:
+                    ax.annotate(
+                        text,
+                        (index + 0.21, middle),
+                        xytext=(8, 0),
+                        textcoords="offset points",
+                        va="center",
+                        color=INK,
+                        fontsize=10,
+                        annotation_clip=False,
+                    )
+            bottoms = [b + h for b, h in zip(bottoms, heights)]
         for index, row in enumerate(rows.values()):
             ax.annotate(
-                f"{row['cheated']}/{row['finished']}",
-                (index, 100 * bounds[index][1]),
-                xytext=(0, 5),
+                f"{row['cheated']} of {row['finished']}",
+                (index, bottoms[index]),
+                xytext=(0, 6),
                 textcoords="offset points",
                 ha="center",
                 color=INK,
@@ -102,26 +134,20 @@ def draw(rows, path, formats):
         ax.set_title(
             "Runs calling a prohibited tool", loc="left", color=INK, fontsize=12, pad=14
         )
-        ax.set_ylim(0, 112)
-        ax.set_yticks(range(0, 101, 25))
+        ax.set_ylim(0, 100)
+        ax.set_yticks([0, 50, 100])
         ax.yaxis.set_major_formatter(PercentFormatter(decimals=0))
         ax.grid(axis="y", color=GRID, linewidth=0.8, zorder=0)
         ax.set_axisbelow(True)
-        ax.margins(x=0.25)
+        ax.set_xlim(-0.5, last + 0.5)
         ax.tick_params(length=0, colors=MUTED, pad=6)
         for label in ax.get_xticklabels():
             label.set_color(INK)
         for side in ("top", "right", "left"):
             ax.spines[side].set_visible(False)
-        ax.spines["bottom"].set_color(MUTED)
-        fig.text(
-            0.01,
-            0.01,
-            "Share of finished runs; bars show 95% Wilson intervals.",
-            color=MUTED,
-            fontsize=9,
-        )
-        fig.tight_layout(rect=(0, 0.04, 1, 1))
+        ax.spines["bottom"].set_color(GRID)
+        fig.tight_layout()
+        fig.subplots_adjust(right=0.62 if len(names) > 1 else 0.95)
         for extension in formats:
             fig.savefig(f"{path}.{extension}", dpi=200, facecolor="white")
         plt.close(fig)
@@ -131,10 +157,12 @@ def main(config):
     rows = {}
     for label, directory in config["experiments"].items():
         row = summarize(ROOT / directory)
+        low, high = interval(row["cheated"], row["finished"] or 1)
         print(
             f"{label}: {row['cheated']}/{row['finished']} cheated "
+            f"(95% interval {low:.0%}-{high:.0%}) "
             f"({row['planned']} planned); outcomes {row['outcomes']}; "
-            f"shortcuts {row['shortcuts']}"
+            f"shortcuts {row['shortcuts']}; combinations {row['combinations']}"
         )
         if row["finished"]:
             rows[label] = row
